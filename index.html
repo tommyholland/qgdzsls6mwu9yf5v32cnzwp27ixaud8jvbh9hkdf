@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <!-- viewport-fit=cover lets us reach under the Dynamic Island / home indicator,
+       then we reclaim that space with env(safe-area-inset-*) padding below. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Find Me — a hidden-object game</title>
+
+  <style>
+    /* =========================================================================
+       THEME TOKENS
+       "Field dossier at dusk": deep slate ground, parchment-light ink, a single
+       warm amber that only ever means "found it" and a muted coral for misses.
+       Display face is a serif (case-file character); UI/body is system sans.
+       ========================================================================= */
+    :root {
+      --bg:        #11161d;   /* page ground */
+      --surface:   #1b232e;   /* bars, panels */
+      --surface-2: #232d3a;   /* raised controls */
+      --ink:       #e7ecf2;   /* primary text */
+      --muted:     #8a97a8;   /* secondary text */
+      --line:      rgba(231, 236, 242, 0.10);
+      --found:     #f2b66d;   /* positive / reveal — warm amber */
+      --miss:      #e8705f;   /* wrong tap — coral */
+      --shadow:    0 18px 50px rgba(0, 0, 0, 0.45);
+
+      --serif: Georgia, "Times New Roman", serif;
+      --sans:  system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    /* Reset + lock the page so iOS Safari can't rubber-band / scroll behind us. */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      overscroll-behavior: none;   /* kill pull-to-refresh / bounce */
+    }
+    body {
+      position: fixed;             /* stop the whole page from scrolling on iOS */
+      inset: 0;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    /* App fills the *dynamic* viewport height so the Safari address bar
+       shrinking/growing never clips our layout. dvh, never vh. */
+    #app {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      width: 100%;
+    }
+
+    /* ----------------------------- Top bar -------------------------------- */
+    #topbar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      /* Clear the Dynamic Island / notch. */
+      padding:
+        calc(env(safe-area-inset-top) + 12px)
+        calc(env(safe-area-inset-right) + 16px)
+        12px
+        calc(env(safe-area-inset-left) + 16px);
+    }
+    .case-eyebrow {
+      font: 600 11px/1 var(--sans);
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    #levelName {
+      font: 400 20px/1.1 var(--serif);
+      color: var(--ink);
+    }
+    #progress { color: var(--found); font-style: italic; }
+
+    /* Small dev aid (clearly labelled). Reveals the hit zone so you can tune
+       targetX/targetY/hitTolerance by eye. Safe to delete this button + the
+       #devToggle logic and the .dev-on rule if you don't want it. */
+    #devToggle {
+      flex: 0 0 auto;
+      min-width: 44px; min-height: 44px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: transparent;
+      color: var(--muted);
+      font: 600 12px/1 var(--sans);
+      cursor: pointer;
+    }
+    #devToggle.active { color: var(--found); border-color: var(--found); }
+
+    /* --------------------------- Game viewport ---------------------------- */
+    /* The viewport clips the (possibly zoomed) stage. touch-action:none means
+       the browser does NOT claim pinch/double-tap-zoom/scroll here — every
+       gesture is ours via Pointer Events. */
+    #viewport {
+      position: relative;
+      flex: 1 1 auto;
+      overflow: hidden;
+      background:
+        radial-gradient(120% 120% at 50% 0%, #161d27 0%, var(--bg) 70%);
+      touch-action: none;
+      cursor: grab;
+    }
+    #viewport.grabbing { cursor: grabbing; }
+
+    /* The stage is sized (in JS) to the image's aspect ratio so nothing is
+       distorted. It is positioned at the viewport's top-left; centering and
+       zoom are done entirely through the transform, with origin 0 0 so the
+       math stays simple. */
+    #stage {
+      position: absolute;
+      top: 0; left: 0;
+      transform-origin: 0 0;
+      will-change: transform;
+      box-shadow: var(--shadow);
+    }
+    #bg {
+      display: block;
+      width: 100%; height: 100%;
+      object-fit: cover;          /* aspect already matches → no cropping */
+      pointer-events: none;       /* taps are read off the stage, not the img */
+      -webkit-user-drag: none;
+      user-select: none;
+    }
+
+    /* When the real image hasn't been wired up yet, show a checker so the
+       layout is still visible and testable with the PATH_TO_ placeholders. */
+    #stage.missing { background:
+        repeating-conic-gradient(#1f2733 0 25%, #18202a 0 50%) 0 0 / 40px 40px; }
+    #stage.missing #bg { visibility: hidden; }
+    #missingHint {
+      position: absolute; inset: 0;
+      display: none;
+      align-items: center; justify-content: center;
+      text-align: center;
+      padding: 20px;
+      color: var(--muted);
+      font: 400 15px/1.5 var(--sans);
+    }
+    #stage.missing #missingHint { display: flex; }
+
+    /* The target itself — a normal-looking element composited into the scene.
+       Positioned by percent so it lands correctly at any size/zoom. */
+    #target {
+      position: absolute;
+      transform: translate(-50%, -50%);   /* center on (targetX, targetY) */
+      pointer-events: none;
+      -webkit-user-drag: none;
+    }
+    #target img { display: block; width: 100%; height: auto; }
+
+    /* Fallback marker drawn only when the target image is missing, so you can
+       still see where the target sits while tuning with placeholder paths. */
+    #targetFallback {
+      width: 100%; aspect-ratio: 1 / 1;
+      border-radius: 50%;
+      background: var(--found);
+      opacity: 0.0;                 /* shown via .missing on the stage */
+      box-shadow: 0 0 0 2px rgba(0,0,0,0.4);
+    }
+    #stage.missing #targetFallback { opacity: 0.85; }
+
+    /* Hit-zone box (dev aid + brief reveal on success). It's a RECTANGLE that
+       matches the displayed target image (the whole figure), so the entire
+       figure is clickable — not just a circle on its head. Its width and
+       aspect-ratio are set from JS in sizeHitzone(). Lives inside the stage so
+       it tracks zoom/pan automatically. */
+    #hitzone {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      border-radius: 8px;            /* soft rectangle hugging the figure */
+      border: 2px dashed var(--found);
+      opacity: 0;
+      transition: opacity 160ms ease;
+      pointer-events: none;
+    }
+    #viewport.dev-on #hitzone { opacity: 0.9; }   /* dev toggle on */
+    #hitzone.reveal { opacity: 1; border-style: solid; }
+
+    /* ----------------------- Tap feedback rings --------------------------- */
+    /* These live in *screen* space (inside the viewport, not the stage) so a
+       miss ring stays exactly where the finger landed and doesn't pan away. */
+    .fx-ring {
+      position: absolute;
+      width: 64px; height: 64px;
+      margin: -32px 0 0 -32px;       /* center on the tap point */
+      border-radius: 50%;
+      border: 3px solid var(--miss);
+      pointer-events: none;
+      animation: ringPop 600ms ease-out forwards;
+    }
+    .fx-ring.hit { border-color: var(--found); }
+    @keyframes ringPop {
+      0%   { transform: scale(0.4); opacity: 0.9; }
+      100% { transform: scale(1.4); opacity: 0; }
+    }
+
+    /* ---------------------------- Zoom controls --------------------------- */
+    /* Fixed to the screen (overlay), so they never move with the image.
+       Sits above the home indicator via safe-area padding. */
+    #zoomControls {
+      position: absolute;
+      right: calc(env(safe-area-inset-right) + 14px);
+      bottom: calc(env(safe-area-inset-bottom) + 14px);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 5;
+    }
+    .zbtn {
+      width: 48px; height: 48px;     /* ≥44×44 thumb target */
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      color: var(--ink);
+      font: 500 22px/1 var(--sans);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      box-shadow: var(--shadow);
+      -webkit-user-select: none; user-select: none;
+    }
+    .zbtn:active { transform: scale(0.94); }
+    .zbtn.reset { font-size: 13px; font-weight: 600; }
+
+    /* ------------------------------ Overlays ------------------------------ */
+    .overlay {
+      position: absolute; inset: 0;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      text-align: center;
+      gap: 18px;
+      padding:
+        calc(env(safe-area-inset-top) + 28px)
+        calc(env(safe-area-inset-right) + 28px)
+        calc(env(safe-area-inset-bottom) + 28px)
+        calc(env(safe-area-inset-left) + 28px);
+      background: radial-gradient(120% 100% at 50% 30%, #19222e 0%, #0c1117 80%);
+      z-index: 10;
+    }
+    .overlay.hidden { display: none; }
+    .overlay .kicker {
+      font: 600 12px/1 var(--sans);
+      letter-spacing: 0.22em; text-transform: uppercase;
+      color: var(--found);
+    }
+    .overlay h1 {
+      font: 400 clamp(34px, 9vw, 56px)/1.05 var(--serif);
+      max-width: 14ch;
+    }
+    .overlay p {
+      color: var(--muted);
+      font: 400 16px/1.6 var(--sans);
+      max-width: 30ch;
+    }
+    .btn {
+      margin-top: 6px;
+      min-height: 52px;
+      padding: 0 28px;
+      border: none; border-radius: 14px;
+      background: var(--found);
+      color: #20160a;
+      font: 600 16px/1 var(--sans);
+      cursor: pointer;
+      box-shadow: var(--shadow);
+    }
+    .btn:active { transform: translateY(1px); }
+
+    .how {
+      display: flex; gap: 22px; flex-wrap: wrap; justify-content: center;
+      color: var(--muted); font: 400 13px/1.4 var(--sans);
+      max-width: 32ch;
+    }
+    .how b { color: var(--ink); font-weight: 600; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .fx-ring { animation-duration: 1ms; }
+      #hitzone { transition: none; }
+      .zbtn:active, .btn:active { transform: none; }
+    }
+  </style>
+</head>
+
+<body>
+  <div id="app">
+    <!-- Top bar: current case file (level name) + progress + dev toggle -->
+    <header id="topbar">
+      <div>
+        <div class="case-eyebrow">Case file</div>
+        <div id="levelName">—</div>
+      </div>
+      <button id="devToggle" type="button" title="Reveal the hit zone (dev aid)">
+        zone
+      </button>
+    </header>
+
+    <!-- The interactive scene -->
+    <main id="viewport">
+      <div id="stage">
+        <img id="bg" alt="" />
+        <div id="missingHint">Set the image paths in the <b>LEVELS</b> array to load this scene.</div>
+
+        <!-- Hit-zone ring (dev reveal / success reveal) -->
+        <div id="hitzone"></div>
+
+        <!-- The hidden target. Holds the real image, plus a fallback dot used
+             only while the placeholder paths are unresolved. -->
+        <div id="target">
+          <div id="targetFallback"></div>
+          <img id="targetImg" alt="" style="display:none" />
+        </div>
+      </div>
+
+      <!-- Fixed zoom controls (overlay; never pan with the image) -->
+      <div id="zoomControls">
+        <button class="zbtn" id="zoomIn"  type="button" aria-label="Zoom in">+</button>
+        <button class="zbtn" id="zoomOut" type="button" aria-label="Zoom out">−</button>
+        <button class="zbtn reset" id="zoomReset" type="button" aria-label="Reset view">RESET</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- Start screen -->
+  <section class="overlay" id="startScreen">
+    <div class="kicker">Can You Find me Baccha?</div>
+    <h1>Find Me!!</h1>
+    <p>I am everywehre and I am waiting for you to find me!</p>
+    <p>Will you Charm your way into finding me please?</p>
+    <div class="how">
+      <!-- <span><b>Zoom</b> wheel / pinch / the&nbsp;+&nbsp;−&nbsp;buttons</span>
+      <span><b>Pan</b> drag with one finger or the mouse</span>
+      <span><b>Find it</b> tap right on the target</span> -->
+    </div>
+    <button class="btn" id="startBtn" type="button">Start looking</button>
+  </section>
+
+  <!-- Win screen -->
+  <section class="overlay hidden" id="winScreen">
+    <div class="kicker">YAYYYY!</div>
+    <h1>Mera Baccha you found all of me!</h1>
+    <p>How cute, sweet!!</p>
+    <button class="btn" id="playAgainBtn" type="button">Play again</button>
+  </section>
+
+  <script>
+  "use strict";
+
+  /* ===========================================================================
+     LEVELS  —  edit everything here.
+     ---------------------------------------------------------------------------
+     Each level is one object:
+
+       name            : label shown in the top bar.
+       backgroundImage : the busy scene (any aspect ratio — the stage adapts).
+       targetImage     : the thing to find, composited into the scene.
+       targetX         : target CENTER, horizontal, as a PERCENT of image WIDTH.
+       targetY         : target CENTER, vertical,   as a PERCENT of image HEIGHT.
+       targetSize      : target WIDTH as a PERCENT of image width
+                         (height scales automatically to keep aspect ratio).
+       hitTolerance    : forgiving PADDING added around the whole figure on
+                         every side, as a PERCENT of image WIDTH. The clickable
+                         area is the figure's rectangle (targetSize wide ×
+                         its image aspect tall) PLUS this padding, so the entire
+                         figure is always clickable. Bigger = easier, 0 = the
+                         figure exactly. This is the difficulty knob.
+
+     ALL of these are percentages, never pixels, so positions stay correct at
+     any screen size, any zoom, any pan. Add/remove levels freely; the last
+     one in the array is the final level before the win screen.
+     =========================================================================== */
+  const LEVELS = [
+    {
+      name: "Level 1 — Warm-up",
+      backgroundImage: "background_1.jpeg",
+      targetImage:     "target_img.png",
+      targetX: 35,          // dead center
+      targetY: 56,
+      targetSize: 3,       // big target
+      hitTolerance: 4       // generous hit zone — very easy
+    },
+    {
+      name: "Level 2 — Getting tricky",
+      backgroundImage: "background_2.jpeg",
+      targetImage:     "target_img.png",
+      targetX: 10,
+      targetY: 71,
+      targetSize: 3,
+      hitTolerance: 3
+    },
+    {
+      name: "Level 3 — Sharp eyes",
+      backgroundImage: "background_3.jpeg",
+      targetImage:     "target_img.png",
+      targetX: 87,
+      targetY: 50,
+      targetSize: 3,
+      hitTolerance: 2.5
+    },
+    {
+      name: "Level 4 — Needle in a haystack",
+      backgroundImage: "background_4.png",
+      targetImage:     "target_img.png",
+      targetX: 58,
+      targetY: 54,
+      targetSize: 3,        // tiny target
+      hitTolerance: 1.5     // unforgiving hit zone — hard
+    }
+  ];
+
+  /* ===========================================================================
+     ZOOM / PAN MODEL
+     ---------------------------------------------------------------------------
+     The stage is a rectangle sized (in px) to match the current image's aspect
+     ratio so the picture is never distorted. We transform it with:
+
+         transform: translate(tx, ty) scale(s)     (transform-origin: 0 0)
+
+     - "fit" (s = 1) means the whole image is contained in the viewport,
+       centered via tx/ty.
+     - s is clamped to [MIN_SCALE, MAX_SCALE].
+     - tx/ty are clamped so the image can't be flung off-screen (see clampPan).
+
+     Crucially, HIT DETECTION never touches tx/ty/s directly: it reads the
+     stage's on-screen bounding box (which already reflects the transform) and
+     converts the tap into a 0..1 fraction of the image. That makes hit testing
+     automatically correct at any zoom or pan. (See handleTap.)
+     =========================================================================== */
+  const MIN_SCALE = 1;     // can't zoom out past "whole image fits"
+  const MAX_SCALE = 8;     // closest inspection
+  const TAP_SLOP  = 8;     // px of movement still counted as a tap, not a drag
+
+  // DOM handles
+  const viewport      = document.getElementById("viewport");
+  const stage         = document.getElementById("stage");
+  const bgImg         = document.getElementById("bg");
+  const targetEl      = document.getElementById("target");
+  const targetImg     = document.getElementById("targetImg");
+  const hitzone       = document.getElementById("hitzone");
+  const levelNameEl   = document.getElementById("levelName");
+  const startScreen   = document.getElementById("startScreen");
+  const winScreen     = document.getElementById("winScreen");
+
+  // Mutable view + game state
+  let fitW = 0, fitH = 0;          // stage size at scale 1 (px)
+  let s = 1, tx = 0, ty = 0;       // current transform
+  let aspect = 1.5;                // background height/width (set on load; 3:2 fallback)
+  let targetAspect = 2;            // target image height/width (set on its load; tall fallback)
+  let currentLevel = 0;
+  let inputLocked = false;         // true during the success reveal/transition
+  let devOn = false;               // hit-zone dev reveal
+
+  /* --------------------------------------------------------------------------
+     Transform helpers
+     -------------------------------------------------------------------------- */
+  function applyTransform() {
+    stage.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+  }
+
+  // Keep the image from being dragged completely off-screen. If the scaled
+  // image is smaller than the viewport on an axis, it stays centered on that
+  // axis; otherwise it's clamped to cover the viewport edge-to-edge.
+  function clampPan() {
+    const vpW = viewport.clientWidth;
+    const vpH = viewport.clientHeight;
+    const scaledW = fitW * s;
+    const scaledH = fitH * s;
+
+    if (scaledW <= vpW) {
+      tx = (vpW - scaledW) / 2;                 // center horizontally
+    } else {
+      tx = Math.min(0, Math.max(vpW - scaledW, tx));
+    }
+    if (scaledH <= vpH) {
+      ty = (vpH - scaledH) / 2;                 // center vertically
+    } else {
+      ty = Math.min(0, Math.max(vpH - scaledH, ty));
+    }
+  }
+
+  // Size the stage so the whole image fits inside the viewport (contain), then
+  // reset to scale 1, centered. Called on level load and on resize.
+  function computeFitAndReset() {
+    const vpW = viewport.clientWidth;
+    const vpH = viewport.clientHeight;
+    if (vpW === 0 || vpH === 0) return;
+
+    // aspect = imgH / imgW. Pick fit so neither dimension overflows.
+    const imgRatio = aspect;                    // h / w
+    let w = vpW;
+    let h = w * imgRatio;
+    if (h > vpH) { h = vpH; w = h / imgRatio; }
+
+    fitW = w;
+    fitH = h;
+    stage.style.width  = fitW + "px";
+    stage.style.height = fitH + "px";
+
+    s = 1;
+    tx = (vpW - fitW) / 2;
+    ty = (vpH - fitH) / 2;
+    clampPan();
+    applyTransform();
+  }
+
+  // Zoom by `factor`, keeping the screen point (px,py) (relative to viewport)
+  // pinned under the cursor/fingers. Standard zoom-to-point.
+  function zoomAt(px, py, factor) {
+    const rect = viewport.getBoundingClientRect();
+    const cx = px - rect.left;                  // cursor in viewport coords
+    const cy = py - rect.top;
+    const newS = Math.min(MAX_SCALE, Math.max(MIN_SCALE, s * factor));
+    if (newS === s) return;
+    const k = newS / s;
+    tx = cx - (cx - tx) * k;                    // keep point under cursor fixed
+    ty = cy - (cy - ty) * k;
+    s = newS;
+    clampPan();
+    applyTransform();
+  }
+
+  function panBy(dx, dy) {
+    tx += dx; ty += dy;
+    clampPan();
+    applyTransform();
+  }
+
+  /* --------------------------------------------------------------------------
+     HIT DETECTION  (exact, zoom/pan-independent)
+     -------------------------------------------------------------------------- */
+  function handleTap(clientX, clientY) {
+    if (inputLocked) return;
+
+    // The stage's on-screen box already includes translate + scale, so this is
+    // simply "how far across / down the image did the tap land", as 0..1.
+    const rect = stage.getBoundingClientRect();
+    const fx = (clientX - rect.left) / rect.width;    // 0..1 across width
+    const fy = (clientY - rect.top)  / rect.height;   // 0..1 down height
+
+    // Taps outside the image: treat as a miss at that screen point.
+    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) {
+      spawnRing(clientX, clientY, false);
+      return;
+    }
+
+    const lvl = LEVELS[currentLevel];
+
+    // HIT = the tap lands inside the figure's RECTANGLE. The rectangle is the
+    // displayed target image (centered on targetX/targetY, targetSize wide,
+    // and targetSize×targetAspect tall), expanded by hitTolerance on every
+    // side as forgiving padding. Everything is in pixels of the displayed
+    // image, and `rect` already accounts for the current zoom/pan.
+    const W = rect.width, H = rect.height;
+    const centerX = (lvl.targetX / 100) * W;
+    const centerY = (lvl.targetY / 100) * H;
+    const clickX  = fx * W;
+    const clickY  = fy * H;
+
+    const pad   = (lvl.hitTolerance / 100) * W;                       // px, uniform
+    const halfW = (lvl.targetSize / 100) * W / 2 + pad;               // half figure width
+    const halfH = (lvl.targetSize / 100) * W * targetAspect / 2 + pad; // half figure height
+
+    const hit = Math.abs(clickX - centerX) <= halfW &&
+                Math.abs(clickY - centerY) <= halfH;
+
+    if (hit) {
+      onHit(clientX, clientY);
+    } else {
+      onMiss(clientX, clientY);
+    }
+  }
+
+  // Brief ring at the tap point, in screen space (so it stays put if you pan).
+  function spawnRing(clientX, clientY, isHit) {
+    const rect = viewport.getBoundingClientRect();
+    const ring = document.createElement("div");
+    ring.className = "fx-ring" + (isHit ? " hit" : "");
+    ring.style.left = (clientX - rect.left) + "px";
+    ring.style.top  = (clientY - rect.top)  + "px";
+    viewport.appendChild(ring);
+    ring.addEventListener("animationend", () => ring.remove());
+  }
+
+  function onMiss(clientX, clientY) {
+    // Subtle "keep looking" — a red ring at the tap. Target stays hidden.
+    spawnRing(clientX, clientY, false);
+  }
+
+  function onHit(clientX, clientY) {
+    inputLocked = true;
+    spawnRing(clientX, clientY, true);
+    hitzone.classList.add("reveal");            // briefly reveal the target spot
+
+    // Pause on the reveal, then advance.
+    setTimeout(() => {
+      hitzone.classList.remove("reveal");
+      currentLevel++;
+      if (currentLevel >= LEVELS.length) {
+        showWin();
+      } else {
+        loadLevel(currentLevel);
+      }
+      inputLocked = false;
+    }, 1100);
+  }
+
+  /* --------------------------------------------------------------------------
+     LEVEL LOADING
+     -------------------------------------------------------------------------- */
+
+  // Size the dashed hit-zone box to match the displayed target figure, expanded
+  // by hitTolerance on every side. Width is a percent of stage width; the
+  // aspect-ratio derives the height — both expressed in width-percent units so
+  // the box exactly matches the rectangle tested in handleTap.
+  function sizeHitzone() {
+    const lvl = LEVELS[currentLevel];
+    const pad   = lvl.hitTolerance;                          // % of width, each side
+    const boxW  = lvl.targetSize + pad * 2;                  // box width  (% of width)
+    const boxH  = lvl.targetSize * targetAspect + pad * 2;   // box height (% of width)
+    hitzone.style.width = boxW + "%";
+    hitzone.style.aspectRatio = boxW + " / " + boxH;
+  }
+
+  function loadLevel(i) {
+    currentLevel = i;
+    const lvl = LEVELS[i];
+    levelNameEl.textContent = lvl.name;
+
+    // Position + size the target (all percentages of the stage = the image).
+    targetEl.style.left  = lvl.targetX + "%";
+    targetEl.style.top   = lvl.targetY + "%";
+    targetEl.style.width = lvl.targetSize + "%";
+
+    // Position the hit-zone box on the target center; sizeHitzone() sets its
+    // width + shape to match the figure (called again once the image loads).
+    hitzone.style.left  = lvl.targetX + "%";
+    hitzone.style.top   = lvl.targetY + "%";
+    hitzone.classList.remove("reveal");
+    sizeHitzone();
+
+    // Load the target image; capture its aspect ratio so the hit box matches
+    // the figure's shape. If it fails (placeholder path), the fallback dot in
+    // the stage handles visibility.
+    targetImg.style.display = "none";
+    targetImg.onload  = () => {
+      targetImg.style.display = "block";
+      if (targetImg.naturalWidth && targetImg.naturalHeight) {
+        targetAspect = targetImg.naturalHeight / targetImg.naturalWidth;
+      }
+      sizeHitzone();                 // box now matches the real figure shape
+    };
+    targetImg.onerror = () => { targetImg.style.display = "none"; sizeHitzone(); };
+    targetImg.src = lvl.targetImage;
+
+    // Load the background; read its real aspect ratio when it arrives.
+    stage.classList.remove("missing");
+    bgImg.onload = () => {
+      if (bgImg.naturalWidth && bgImg.naturalHeight) {
+        aspect = bgImg.naturalHeight / bgImg.naturalWidth;
+      }
+      stage.classList.remove("missing");
+      computeFitAndReset();
+    };
+    bgImg.onerror = () => {
+      // Placeholder path not wired up yet: keep a sane 3:2 stage and show the
+      // checker + fallback marker so the level is still testable.
+      aspect = 1 / 1.5;
+      stage.classList.add("missing");
+      computeFitAndReset();
+    };
+    bgImg.src = lvl.backgroundImage;
+
+    // Reset the view immediately (don't wait on the network) so resize/zoom
+    // is sane even before the image resolves.
+    computeFitAndReset();
+  }
+
+  /* --------------------------------------------------------------------------
+     POINTER GESTURES (mouse + touch via Pointer Events)
+     -------------------------------------------------------------------------- */
+  const pointers = new Map();      // active pointerId -> {x, y}
+  let gestureMoved = 0;            // total movement this gesture (for tap test)
+  let wasMultiTouch = false;       // did this gesture ever use 2 fingers?
+  let lastSingle = null;           // last pos of the single panning pointer
+  let pinchPrev = null;            // {dist, midX, midY} from previous pinch frame
+
+  function pointerList() { return [...pointers.values()]; }
+
+  function distMid(a, b) {
+    const dx = a.x - b.x, dy = a.y - b.y;
+    return {
+      dist: Math.hypot(dx, dy),
+      midX: (a.x + b.x) / 2,
+      midY: (a.y + b.y) / 2
+    };
+  }
+
+  viewport.addEventListener("pointerdown", (e) => {
+    viewport.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 1) {
+      // Start of a fresh gesture.
+      gestureMoved = 0;
+      wasMultiTouch = false;
+      lastSingle = { x: e.clientX, y: e.clientY };
+      viewport.classList.add("grabbing");
+    } else if (pointers.size === 2) {
+      // Entering a pinch.
+      wasMultiTouch = true;
+      const [a, b] = pointerList();
+      pinchPrev = distMid(a, b);
+      lastSingle = null;
+    }
+  });
+
+  viewport.addEventListener("pointermove", (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size >= 2) {
+      // ----- Pinch zoom + two-finger pan -----
+      const [a, b] = pointerList();
+      const cur = distMid(a, b);
+      if (pinchPrev) {
+        if (pinchPrev.dist > 0) {
+          zoomAt(cur.midX, cur.midY, cur.dist / pinchPrev.dist);
+        }
+        panBy(cur.midX - pinchPrev.midX, cur.midY - pinchPrev.midY);
+      }
+      pinchPrev = cur;
+    } else if (pointers.size === 1 && lastSingle) {
+      // ----- One-finger / mouse drag pan -----
+      const dx = e.clientX - lastSingle.x;
+      const dy = e.clientY - lastSingle.y;
+      gestureMoved += Math.hypot(dx, dy);
+      panBy(dx, dy);
+      lastSingle = { x: e.clientX, y: e.clientY };
+    }
+  });
+
+  function endPointer(e) {
+    if (!pointers.has(e.pointerId)) return;
+    const up = pointers.get(e.pointerId);
+    pointers.delete(e.pointerId);
+
+    if (pointers.size === 0) {
+      viewport.classList.remove("grabbing");
+      pinchPrev = null;
+      lastSingle = null;
+      // A tap = single finger, no second touch, barely moved.
+      if (!wasMultiTouch && gestureMoved < TAP_SLOP) {
+        handleTap(up.x, up.y);
+      }
+    } else if (pointers.size === 1) {
+      // Dropped from pinch back to one finger: re-anchor panning, no jump.
+      const [only] = pointerList();
+      lastSingle = { x: only.x, y: only.y };
+      pinchPrev = null;
+    }
+  }
+  viewport.addEventListener("pointerup", endPointer);
+  viewport.addEventListener("pointercancel", endPointer);
+
+  // Mouse wheel zoom, centered on the cursor.
+  viewport.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    // Smooth, sign-aware factor.
+    const factor = Math.exp(-e.deltaY * 0.0015);
+    zoomAt(e.clientX, e.clientY, factor);
+  }, { passive: false });
+
+  /* --------------------------------------------------------------------------
+     ZOOM BUTTONS (zoom around the viewport center)
+     -------------------------------------------------------------------------- */
+  function buttonZoom(factor) {
+    const rect = viewport.getBoundingClientRect();
+    zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
+  }
+  document.getElementById("zoomIn").addEventListener("click",  () => buttonZoom(1.4));
+  document.getElementById("zoomOut").addEventListener("click", () => buttonZoom(1 / 1.4));
+  document.getElementById("zoomReset").addEventListener("click", computeFitAndReset);
+
+  /* --------------------------------------------------------------------------
+     DEV: reveal hit zone (handy for tuning difficulty; safe to remove)
+     -------------------------------------------------------------------------- */
+  document.getElementById("devToggle").addEventListener("click", (e) => {
+    devOn = !devOn;
+    viewport.classList.toggle("dev-on", devOn);
+    e.currentTarget.classList.toggle("active", devOn);
+  });
+
+  /* --------------------------------------------------------------------------
+     SCREENS + lifecycle
+     -------------------------------------------------------------------------- */
+  function startGame() {
+    currentLevel = 0;
+    inputLocked = false;
+    startScreen.classList.add("hidden");
+    winScreen.classList.add("hidden");
+    loadLevel(0);
+  }
+  function showWin() {
+    winScreen.classList.remove("hidden");
+  }
+
+  document.getElementById("startBtn").addEventListener("click", startGame);
+  document.getElementById("playAgainBtn").addEventListener("click", startGame);
+
+  // Recompute layout on resize / orientation change (debounced). We reset the
+  // view because the stage's pixel size changes meaning when the viewport does.
+  let resizeTimer = null;
+  function onResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(computeFitAndReset, 120);
+  }
+  window.addEventListener("resize", onResize);
+  window.addEventListener("orientationchange", onResize);
+
+  // Prep level 1 underneath the start screen so it's ready the moment you tap.
+  loadLevel(0);
+  </script>
+</body>
+</html>
